@@ -1,0 +1,10 @@
+.telegram/
+.sd-notes/
+.sd-worker.*
+__pycache__/
+tmp*/
+SD-[0-9]*
+Реестр пилота.md
+.env
+.env.*
+config.json
