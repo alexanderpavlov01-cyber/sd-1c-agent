@@ -1,0 +1,20 @@
+*
+!/.githooks/
+!/.gitignore
+!/.gitattributes
+!/.githooks/pre-commit
+!/README.md
+!/AGENTS.md
+!/guide.md
+!/SD-TEST-001 - incident.md
+!/sd_client.py
+!/setup_agent.py
+!/check_public.py
+!/sd_candidates.py
+!/sd_note_delivery.py
+!/sd_worker.py
+!/telegram_delivery.py
+!/test_sd_brief.py
+!/test_setup.py
+!/incident_token_usage.py
+!/run_sd_worker.ps1

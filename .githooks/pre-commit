@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+runtime="$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe"
+if [ -x "$runtime" ]; then
+    exec "$runtime" -X utf8 -B check_public.py
+fi
+exec python -X utf8 -B check_public.py
