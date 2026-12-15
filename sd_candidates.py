@@ -8,6 +8,14 @@ from setup_agent import connect, profile
 PAGE_SIZE = 100
 
 
+def supported_type(card):
+    kind = card.get("request_type")
+    name = kind.get("name") if isinstance(kind, dict) else None
+    return isinstance(name, str) and " ".join(name.casefold().split()) in {
+        "инцидент", "запрос на обслуживание",
+    }
+
+
 def candidates(api, since_ms, group_id, *, closed, group_field="id"):
     result = {}
     for start in range(1, 100 * PAGE_SIZE + 1, PAGE_SIZE):
@@ -16,6 +24,8 @@ def candidates(api, since_ms, group_id, *, closed, group_field="id"):
             "start_index": start,
             "sort_field": "created_time",
             "sort_order": "desc",
+            "fields_required": ["id", "subject", "created_time", "group", "status",
+                                "request_type", "is_service_request"],
             "search_criteria": [{"field": f"group.{group_field}", "value": group_id, "condition": "eq"}],
         }})})
         page = response["list_info"]
@@ -32,6 +42,13 @@ def candidates(api, since_ms, group_id, *, closed, group_field="id"):
             if str(status.get("id")) in closed:
                 continue
             request_id = str(row["id"])
+            if "request_type" not in row and request_id.isascii() and request_id.isdecimal():
+                card = api.get(f"/api/v3/requests/{request_id}")["request"]
+                if str(card["id"]) != request_id:
+                    raise ValueError("Ticket mismatch")
+                row = card
+            if not supported_type(row):
+                continue
             result[request_id] = {
                 "id": request_id,
                 "created_ms": created_ms,

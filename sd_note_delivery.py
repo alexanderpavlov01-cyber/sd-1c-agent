@@ -5,6 +5,7 @@ from hashlib import sha256
 import html
 import json
 from pathlib import Path
+from sd_candidates import supported_type
 import re
 from setup_agent import connect, profile
 import sys
@@ -238,6 +239,8 @@ def _send_brief(ticket, report, api, client, config, allowed_group_names):
         return state
 
     card = api.get(f"/api/v3/requests/{ticket}")["request"]
+    if not supported_type(card):
+        return {"ticket": ticket, "status": "skipped_type"}
     if is_release_task(card.get("subject")):
         return {"ticket": ticket, "status": "skipped_release"}
     group = card.get("group") or {}
@@ -377,6 +380,9 @@ def attach_files(ticket, result, files, api, client, config):
     note = api.get(note_path)["note"]
     if not has_marker(note, f"Автономный разбор 1С · SD-{ticket}") or note.get("show_to_requester") is not False:
         return {**result, "status": "needs_review"}
+    current = api.get(f"/api/v3/requests/{ticket}")["request"]
+    if not supported_type(current) or is_release_task(current.get("subject")):
+        return {**result, "status": "attachments_skipped"}
     attachments = [
         deliver_file(ticket, note_path, name, data, api, client, config)
         for name, data in files.items()
