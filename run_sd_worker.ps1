@@ -11,5 +11,5 @@ if (-not (Test-Path .local/profile.json)) {
     & $runtime -X utf8 -B setup_agent.py
     exit $LASTEXITCODE
 }
-& $runtime -X utf8 -B sd_worker.py 2>> .sd-worker.log
+& $runtime -X utf8 -B sd_worker.py
 exit $LASTEXITCODE

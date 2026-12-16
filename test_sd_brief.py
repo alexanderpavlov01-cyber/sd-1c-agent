@@ -8,6 +8,18 @@ import sd_worker
 
 
 class BriefTests(unittest.TestCase):
+    def test_cli_updated_between_analysis_steps(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", LOCALAPPDATA=tmp), \
+                patch.object(sd_worker.shutil, "which", return_value=None), \
+                patch.object(sd_worker.subprocess, "run") as run:
+            cli = Path(tmp) / "OpenAI/Codex/bin/new/codex.exe"
+            cli.parent.mkdir(parents=True)
+            cli.touch()
+            output = Path(tmp) / "draft.md"
+            output.write_text("ok", encoding="utf8")
+            sd_worker.run_analysis(str(Path(tmp) / "gone.exe"), "test", output)
+            self.assertEqual(run.call_args.args[0][0], str(cli))
+
     def test_queue_uses_type_not_service_flag(self):
         api = Mock()
         rows = [{"id": str(i), "group": {"name": "Demo"}, "created_time": {"value": 1},

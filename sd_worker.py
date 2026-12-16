@@ -4,6 +4,7 @@ from datetime import datetime
 import json
 import logging
 import msvcrt
+import os
 from pathlib import Path
 import re
 from setup_agent import PROFILE, connect, profile
@@ -43,7 +44,23 @@ def has_agent_note(api, ticket, agent):
         start += len(page["notes"])
 
 
+def locate_codex():
+    cli = shutil.which("codex.exe")
+    if cli:
+        return cli
+    if os.environ.get("LOCALAPPDATA"):
+        root = Path(os.environ["LOCALAPPDATA"]) / "OpenAI/Codex/bin"
+        versions = [p for p in root.glob("*/codex.exe") if p.is_file()]
+        if versions:
+            return str(max(versions, key=lambda p: p.stat().st_mtime_ns))
+    raise FileNotFoundError("Codex CLI missing")
+
+
 def run_analysis(codex, prompt, output):
+    logging.info("Starting analysis: %s", output.stem)
+    if Path(codex).is_absolute() and not Path(codex).is_file():
+        logging.warning("Codex executable moved, resolving again")
+        codex = locate_codex()
     subprocess.run([codex, "exec", "--skip-git-repo-check", "--sandbox", "read-only",
                     "-c", 'model_reasoning_effort="high"',
                     "--output-last-message", str(output), "-"], cwd=ROOT,
@@ -287,6 +304,7 @@ def poll(api, cutoff, check, codex, client, config, settings):
     for ticket in sorted(ids):
         if not re.fullmatch(r"[1-9][0-9]*", ticket):
             raise ValueError("Invalid ticket ID")
+        stage = "notes"
         try:
             if has_agent_note(api, ticket, config["author"]):
                 continue
@@ -295,18 +313,23 @@ def poll(api, cutoff, check, codex, client, config, settings):
                 continue
             report = ROOT / f"SD-{ticket} — Разбор и решение.md"
             if not report.exists():
+                stage = "export"
                 card = client["export"](api, ticket)
                 current = card["raw_request"]["request"]
                 if not supported_type(current) or is_release_task(current.get("subject")):
                     continue
                 context = {key: card[key] for key in ("raw_request", "events", "coverage", "errors")}
+                stage = "analysis"
                 create_report(ticket, report, codex, context, settings)
+            stage = "recheck"
             if not has_agent_note(api, ticket, config["author"]):
+                stage = "delivery"
                 result = publish_note(ticket, report.read_text(encoding="utf-8-sig").strip(),
                                       api, client, config, allowed_group_names=config["groups"])
                 logging.info("SD-%s delivery %s", ticket, result["status"])
         except Exception as error:
-            logging.error("SD-%s failed: %s", ticket, type(error).__name__)
+            logging.error("SD-%s failed at %s: %s code=%s", ticket, stage, type(error).__name__,
+                          getattr(error, "winerror", None) or getattr(error, "returncode", None))
             if check:
                 raise
     logging.info("Poll complete, %d open requests checked", len(ids))
@@ -327,15 +350,16 @@ def main():
     if args.check:
         poll(api, cutoff, True, None, client, config, settings)
         return
-    codex = shutil.which("codex.exe")
-    if not codex:
-        raise RuntimeError("codex.exe missing from PATH")
     with (ROOT / ".sd-worker.lock").open("a+b") as lock:
         lock.seek(0)
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        worker_log = logging.FileHandler(PROFILE.parent / "worker-runtime.log", encoding="utf-8")
+        worker_log.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        logging.getLogger().addHandler(worker_log)
+        logging.info("Worker started pid=%d", os.getpid())
         while True:
             try:
-                poll(api, cutoff, False, codex, client, config, settings)
+                poll(api, cutoff, False, locate_codex(), client, config, settings)
             except Exception as error:
                 logging.error("Poll failed: %s", type(error).__name__)
             time.sleep(300)
