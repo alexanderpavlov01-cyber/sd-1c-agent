@@ -8,6 +8,9 @@
 !/guide.md
 !/SD-TEST-001 - incident.md
 !/sd_client.py
+!/sd_images.py
+!/windows_ocr.ps1
+!/test_sd_images.py
 !/setup_agent.py
 !/check_public.py
 !/sd_candidates.py

@@ -19,18 +19,18 @@ class API:
     def __init__(self, config):
         self.cfg = config
 
-    def _open(self, path, params=None):
+    def _open(self, path, params=None, *, accept="application/vnd.manageengine.sdp.v3+json"):
         url = safe_url(self.cfg["base_url"], path)
         if params:
             url += "?" + urlencode(params)
         req = Request(url, headers={
-            "Accept": "application/vnd.manageengine.sdp.v3+json",
+            "Accept": accept,
             self.cfg["auth_header"]: self.cfg.get("auth_prefix", "") + self.cfg["api_key"],
         })
         return build_opener(NoRedirect()).open(req, timeout=30)
 
     def read_bytes(self, path, *, limit):
-        with self._open(path) as response:
+        with self._open(path, accept="*/*") as response:
             data = response.read(limit + 1)
             if len(data) > limit:
                 raise ValueError("Attachment too large")

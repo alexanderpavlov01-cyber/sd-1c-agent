@@ -210,16 +210,52 @@ def split_report(report):
     return brief.strip(), details.strip()
 
 
-def publish_note(ticket, report, api, client, config, *, allowed_group_names=(), files=None):
+def skip_reason(card, ticket, config, allowed_group_names):
+    if not supported_type(card):
+        return "skipped_type"
+    if is_release_task(card.get("subject")):
+        return "skipped_release"
+    if str(card["id"]) != ticket:
+        raise ValueError("Ticket mismatch")
+    if (card.get("group") or {}).get("name") not in allowed_group_names:
+        return "skipped_group"
+    status = (card.get("status") or {}).get("id")
+    if status is None or not str(status).isdecimal():
+        return "skipped_unknown_status"
+    if str(status) in config["closed"] or card.get("is_trashed"):
+        return "skipped_closed"
+    return None
+
+
+def without_image_tokens(value):
+    if isinstance(value, dict):
+        return {k: without_image_tokens(v) for k, v in value.items() if k != "image_token"}
+    if isinstance(value, list):
+        return [without_image_tokens(v) for v in value]
+    return value
+
+
+def request_version(card):
+    # Ignore read flags, SLA clocks and rotating credentials.
+    return {key: without_image_tokens(card.get(key)) for key in (
+        "id", "subject", "description", "resolution", "attachments", "udf_fields",
+        "request_type", "group", "status", "last_updated_time", "technician",
+        "requester", "priority", "category", "subcategory", "item", "template",
+        "is_reopened", "closure_info", "reason_for_cancel", "cancel_requested",
+    )}
+
+
+def publish_note(ticket, report, api, client, config, *, allowed_group_names=(), files=None,
+                 expected_version=None):
     brief, details = split_report(report)
     attachments = dict(files or {})
     if details:
         attachments["analysis.md"] = details.encode("utf-8")
-    result = _send_brief(ticket, brief, api, client, config, allowed_group_names)
-    return attach_files(ticket, result, attachments, api, client, config)
+    result = _send_brief(ticket, brief, api, client, config, allowed_group_names, expected_version)
+    return attach_files(ticket, result, attachments, api, client, config, allowed_group_names)
 
 
-def _send_brief(ticket, report, api, client, config, allowed_group_names):
+def _send_brief(ticket, report, api, client, config, allowed_group_names, expected_version):
     marker = f"Автономный разбор 1С · SD-{ticket}"
     notes_path = f"/api/v3/requests/{ticket}/notes"
     STATE_DIR.mkdir(exist_ok=True)
@@ -239,13 +275,11 @@ def _send_brief(ticket, report, api, client, config, allowed_group_names):
         return state
 
     card = api.get(f"/api/v3/requests/{ticket}")["request"]
-    if not supported_type(card):
-        return {"ticket": ticket, "status": "skipped_type"}
-    if is_release_task(card.get("subject")):
-        return {"ticket": ticket, "status": "skipped_release"}
-    group = card.get("group") or {}
-    if str(card["id"]) != ticket or group.get("name") not in allowed_group_names:
-        raise ValueError("The ticket is outside the pilot queue")
+    reason = skip_reason(card, ticket, config, allowed_group_names)
+    if reason:
+        return {"ticket": ticket, "status": reason}
+    if expected_version is not None and request_version(card) != expected_version:
+        return {"ticket": ticket, "status": "deferred_changed"}
     if not config.get("notes_api_key"):
         raise ValueError("ServiceDesk notes key is missing")
 
@@ -370,7 +404,7 @@ def publish(ticket):
     return publish_note(ticket, report, api, client, config, allowed_group_names=config["groups"], files=files)
 
 
-def attach_files(ticket, result, files, api, client, config):
+def attach_files(ticket, result, files, api, client, config, allowed_group_names):
     if result["status"] != "sent" or not files:
         return result
     note_id = result["note_id"]
@@ -380,13 +414,12 @@ def attach_files(ticket, result, files, api, client, config):
     note = api.get(note_path)["note"]
     if not has_marker(note, f"Автономный разбор 1С · SD-{ticket}") or note.get("show_to_requester") is not False:
         return {**result, "status": "needs_review"}
-    current = api.get(f"/api/v3/requests/{ticket}")["request"]
-    if not supported_type(current) or is_release_task(current.get("subject")):
-        return {**result, "status": "attachments_skipped"}
-    attachments = [
-        deliver_file(ticket, note_path, name, data, api, client, config)
-        for name, data in files.items()
-    ]
+    attachments = []
+    for name, data in files.items():
+        current = api.get(f"/api/v3/requests/{ticket}")["request"]
+        if skip_reason(current, ticket, config, allowed_group_names):
+            return {**result, "status": "attachments_skipped", "attachments": attachments}
+        attachments.append(deliver_file(ticket, note_path, name, data, api, client, config))
     status = "sent" if all(item["status"] == "sent" for item in attachments) else "attachments_pending"
     return {**result, "status": status, "attachments": attachments}
 
