@@ -282,6 +282,36 @@ class FreshnessTests(unittest.TestCase):
         self.assertEqual(self.publish.call_args.args[1], self.brief)
         self.assertEqual(old.read_text(encoding="utf8"), "Устаревший текст")
 
+    def test_chronology_preserves_event_indexes_and_missing_times(self):
+        card = self.card(resolution={"content": "Готово", "submitted_on": {"value": "20"}})
+        card["events"] = [
+            {"detail": {"notification": {"sent_time": {"value": "30"}}}},
+            {"detail": {"note": {"added_time": {"value": "10"}, "last_updated_time": {"value": "40"}}}},
+            {"summary": {"performed_time": {"value": "-1"}}},
+            {"timestamp": {"epoch_ms": 20}}]
+        rows = sd_worker.chronology(card)
+        self.assertEqual([r["ms"] for r in rows], [10, 20, 20, 30, None])
+        self.assertEqual([r.get("event_index") for r in rows], [1, None, 3, 0, 2])
+        self.assertEqual(rows[0]["edited_ms"], 40)
+        self.assertEqual(rows[1]["kind"], "resolution")
+        self.assertIn("notification", card["events"][0]["detail"])
+
+    def test_updated_timeline_and_case_rules_reach_both_stages(self):
+        initial = self.card("Список пуст")
+        latest = self.card("Список пуст", "Появился вариант")
+        latest["events"][1]["summary"] = {"sent_time": {"value": "30"}}
+        self.poll(initial, latest, latest)
+        draft, review = [c.args[1] for c in self.run.call_args_list]
+        for prompt in (draft, review):
+            self.assertIn('"read_at_ms":', prompt)
+            self.assertIn('"chronology":', prompt)
+            for rule in ("согласовать удобное время", "без повторного импорта",
+                         "историю текущего", "Исключи повторное списание",
+                         "ручной выбор, автоподбор и заполнение документа"):
+                self.assertIn(rule, prompt)
+        self.assertNotIn('"ms": 30', draft)
+        self.assertIn('"ms": 30', review)
+
     def test_repeated_change_deferred_without_saving(self):
         self.poll(self.card(), self.card(), self.card("A"), self.card("B"))
         self.assertEqual(self.run.call_count, 3)

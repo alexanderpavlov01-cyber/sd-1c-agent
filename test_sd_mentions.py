@@ -141,6 +141,9 @@ class MentionTests(unittest.TestCase):
             worker.process_ticket(jobs[0], api, 10, "codex", {"export": export}, CONFIG, {})
             self.assertEqual(export.call_count, 3)
             self.assertIn('"questions":', run.call_args.args[1])
+            for call in run.call_args_list:
+                self.assertIn(worker.CASE_RULES, call.args[1])
+                self.assertIn('"chronology":', call.args[1])
             self.assertIn("Где искать?", run.call_args.args[1])
             self.assertNotIn(worker.REVIEW_PROMPT, run.call_args.args[1])
             self.assertEqual(reply.call_args.args[1], "В модуле документа.")

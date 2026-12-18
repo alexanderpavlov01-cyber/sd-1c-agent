@@ -2,6 +2,7 @@
 import argparse
 from dataclasses import asdict
 from datetime import datetime
+from hashlib import sha256
 import json
 import logging
 from logging.handlers import QueueHandler, QueueListener
@@ -103,6 +104,40 @@ def run_analysis(codex, prompt, output):
     if not answer or "SD_READ_FAILED" in answer:
         raise ValueError("Missing incident data")
     return answer
+
+
+CASE_RULES = """
+Применяй только относящиеся к текущей просьбе правила. На этапе проверки заново сверь
+выводы черновика с последней карточкой. Не перечисляй эти правила в ответе.
+
+Сначала отдели актуальную просьбу от цитат и старых договорённостей. Если просят только
+созвон, первое действие — согласовать удобное время. Не придумывай свободный слот.
+Если встреча уже назначена, учти это. Технические вопросы вынеси в короткую повестку.
+История обсуждения сама по себе не является поручением на доработку или расследование.
+
+Для обмена укажи в кратком ответе по каждому объекту целевую систему, способ загрузки
+и проверяемый результат. Разделяй ручное получение и очередную автоматическую загрузку.
+Если результат подтверждён по одному неназванному счёту, не приписывай его обоим.
+Для проверки используй журнал и записи получателя без повторного импорта.
+
+При откате бизнес-процесса отдельно для каждого экземпляра восстанови историю текущего
+цикла с ручными и автоматическими переходами. Определи последнюю корректную точку,
+целевую активную задачу и статус. Сверь их с картой маршрута. Если история неполна,
+оставь этап неопределённым и назови недостающую проверку. Предусмотри проверку защиты
+от повторного автопроведения при записи основания в тестовом контуре. Сам ничего не меняй.
+
+Если сбой не воспроизведён, отдели похожие записи копии от подтверждённого случая.
+В кратком ответе укажи, как при повторе сразу передать идентификатор, время и исходное
+состояние до изменения документов. До повторной передачи или списания сверь фактическую
+отгрузку, движения и уже принятые сообщения. Исключи повторное списание.
+
+В chronology время указано в миллисекундах Unix. event_index — индекс в events с нуля.
+Сопоставь последнюю содержательную реплику по каждому симптому с решением, временем
+чтения карточки и датой снимка 1С. Учитывай правки примечаний. Не определяй порядок
+по пустым или одинаковым меткам. Различай ручной выбор, автоподбор и заполнение документа.
+Не переноси состояние старой копии на момент ответа. Подтверждение ручного выбора
+не доказывает причину восстановления, автоподбор или заполнение остальных полей.
+"""
 
 
 DIAGNOSTIC_RULES = """
@@ -281,8 +316,38 @@ def prepare_report(answer):
     return brief + ("\n\n## Подробный разбор\n\n" + details if details else "")
 
 
+def chronology(card):
+    """Index the unmodified conversation and resolution using ServiceDesk timestamps."""
+    def epoch(*values):
+        for raw in values:
+            value = raw.get("value") if isinstance(raw, dict) else raw
+            if re.fullmatch(r"[1-9][0-9]{0,15}", str(value)):
+                return int(value)
+        return None
+
+    rows = []
+    resolution = card["raw_request"]["request"].get("resolution") or {}
+    if resolution.get("content"):
+        rows.append(dict(kind="resolution", ms=epoch(resolution.get("submitted_on"))))
+    for index, event in enumerate(card["events"]):
+        summary = event.get("summary") or {}
+        detail = event.get("detail") or {}
+        body = detail.get("note") or detail.get("notification") or {}
+        stamp = epoch(body.get("added_time"), body.get("sent_time"), body.get("created_time"),
+                      summary.get("performed_time"), summary.get("sent_time"),
+                      (event.get("timestamp") or {}).get("epoch_ms"))
+        row = dict(event_index=index, kind=summary.get("type"), ms=stamp)
+        edited = epoch(body.get("last_updated_time"))
+        if edited and edited != stamp:
+            row["edited_ms"] = edited
+        rows.append(row)
+    return sorted(rows, key=lambda row: (row["ms"] is None, row["ms"] or 0))
+
+
 def analysis_context(api, ticket, card):
     context = {key: card[key] for key in ("raw_request", "events", "coverage", "errors")}
+    context["read_at_ms"] = time.time_ns() // 1_000_000
+    context["chronology"] = chronology(card)
     context["screenshot_ocr"] = collect_images(api, ticket, card)
     return context
 
@@ -362,7 +427,7 @@ def create_report(ticket, report, codex, card, settings=None, *, refresh=None):
         prompt += f"Описание подключений 1С для чтения — {settings['context']}. "
     if settings.get("wiki"):
         prompt += f"Через доступный коннектор проверь базу знаний {settings['wiki']}. "
-    prompt += "Не открывай локальные файлы секретов и настроек. " + DIAGNOSTIC_RULES
+    prompt += "Не открывай локальные файлы секретов и настроек. " + DIAGNOSTIC_RULES + CASE_RULES
     direct = bool(card.get("questions"))
     if direct:
         prompt += QUESTION_PROMPT
@@ -496,6 +561,19 @@ def check_coordinator():
         raise SkipAnalysis("coordinator_stopped")
 
 
+def harness_version(settings):
+    """Fingerprint the local rules in use. Never hash credentials or ticket data."""
+    digest = sha256()
+    guide = Path(settings.get("guide") or "guide.md")
+    try:
+        for path in (Path(__file__), ROOT / "sd_note_delivery.py", ROOT / "sd_mentions.py",
+                     ROOT / "sd_images.py", ROOT / "AGENTS.md", ROOT / guide):
+            digest.update(sha256(path.read_bytes()).digest())
+    except OSError:
+        return "unknown"
+    return digest.hexdigest()[:16]
+
+
 def process_ticket(job, api, cutoff, codex, client, config, settings):
     ticket = number(job.ticket)
     stage = "notes"
@@ -523,7 +601,9 @@ def process_ticket(job, api, cutoff, codex, client, config, settings):
         if report.exists():
             report = report.with_name(f"{report.stem} {time.time_ns()}.md")
         stage = "analysis"
+        rules = harness_version(settings)
         version = create_report(ticket, report, codex, context, settings, refresh=refresh)
+        config = dict(config, harness=rules if rules == harness_version(settings) else "unknown")
         stage = "delivery"
         check_coordinator()
         body = report.read_text(encoding="utf-8-sig").strip()

@@ -24,6 +24,8 @@ FILES = {
     "test_sd_queue.py",
     "sd_note_delivery.py",
     "sd_worker.py",
+    "sd_quality.py",
+    "test_sd_quality.py",
     "telegram_delivery.py",
     "test_sd_brief.py",
     "test_setup.py",

@@ -168,8 +168,10 @@ def post_note(client, config, notes_path, description):
     )
 
 
-def confirm(path, note, ticket, marker, report):
+def confirm(path, note, ticket, marker, report, *, harness=None):
     state = {"ticket": ticket, "note_id": str(note.get("id") or "")}
+    if harness:
+        state["harness"] = harness
     settings = (
         note.get("show_to_requester") is False
         and note.get("mark_first_response") in (False, None)
@@ -283,11 +285,11 @@ def _send_brief(ticket, report, api, client, config, allowed_group_names, expect
     if state and state.get("note_id"):
         note = api.get(f'{notes_path}/{state["note_id"]}')["note"]
         if has_marker(note, marker):
-            return confirm(path, note, ticket, marker, report)
+            return confirm(path, note, ticket, marker, report, harness=state.get("harness"))
     else:
         note = find_note(api, notes_path, marker)
         if note:
-            return confirm(path, note, ticket, marker, report)
+            return confirm(path, note, ticket, marker, report, harness=(state or {}).get("harness"))
     if state:
         return state
 
@@ -305,6 +307,8 @@ def _send_brief(ticket, report, api, client, config, allowed_group_names, expect
         raise ValueError("ServiceDesk notes key is missing")
 
     pending = {"ticket": ticket, "status": "pending_confirmation"}
+    if config.get("harness"):
+        pending["harness"] = config["harness"]
     if not claim(path, pending):
         return json.loads(path.read_text(encoding="utf-8"))
 
@@ -326,7 +330,7 @@ def _send_brief(ticket, report, api, client, config, allowed_group_names, expect
     note = api.get(f"{notes_path}/{note_id}")["note"]
     if not has_marker(note, marker):
         return pending
-    return confirm(path, note, ticket, marker, report)
+    return confirm(path, note, ticket, marker, report, harness=pending.get("harness"))
 
 
 def report_files(ticket):
