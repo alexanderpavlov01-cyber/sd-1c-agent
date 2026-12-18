@@ -14,6 +14,10 @@
 !/setup_agent.py
 !/check_public.py
 !/sd_candidates.py
+!/sd_mentions.py
+!/test_sd_mentions.py
+!/sd_queue.py
+!/test_sd_queue.py
 !/sd_note_delivery.py
 !/sd_worker.py
 !/telegram_delivery.py

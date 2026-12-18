@@ -54,7 +54,7 @@ class BriefTests(unittest.TestCase):
                 patch.object(sd_worker, "has_agent_note", return_value=False), \
                 patch.object(sd_worker, "create_report") as analyze, \
                 patch.object(sd_worker, "publish_note") as publish:
-            sd_worker.poll(Mock(), 0, False, None,
+            sd_worker.process_ticket(sd_worker.Job("1"), Mock(), 0, None,
                            {"export": Mock(return_value={"raw_request": {"request": card}})},
                            {"groups": ["Demo"], "closed": [], "author": "Agent"}, {})
             analyze.assert_not_called()
@@ -258,7 +258,11 @@ class FreshnessTests(unittest.TestCase):
 
     def poll(self, *versions):
         export = Mock(side_effect=versions)
-        sd_worker.poll(Mock(), 0, False, "codex", {"export": export}, self.config, {})
+        api = Mock()
+        jobs, complete = sd_worker.scan(api, 0, self.config)
+        self.assertTrue(complete)
+        for job in jobs:
+            sd_worker.process_ticket(job, api, 0, "codex", {"export": export}, self.config, {})
 
     def test_latest_solution_and_reply_reach_final_review(self):
         old = self.root / "SD-1 — Разбор и решение.md"

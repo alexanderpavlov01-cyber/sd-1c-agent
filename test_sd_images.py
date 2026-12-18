@@ -63,5 +63,5 @@ class ImageTests(unittest.TestCase):
     def test_no_image_fetch_in_check_mode(self):
         with patch.object(sd_worker, "candidates", return_value=[{"id": "1"}]), \
                 patch.object(sd_worker, "has_agent_note", return_value=False):
-            sd_worker.poll(self.api, 0, True, None, {}, {"groups": ["test"], "author": "A", "closed": []}, {})
+            sd_worker.scan(self.api, 0, {"groups": ["test"], "author": "A", "closed": []}, check=True)
         self.api.read_bytes.assert_not_called()

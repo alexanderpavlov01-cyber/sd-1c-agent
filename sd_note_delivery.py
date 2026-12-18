@@ -6,6 +6,7 @@ import html
 import json
 from pathlib import Path
 from sd_candidates import supported_type
+from sd_mentions import number, note_activity
 import re
 from setup_agent import connect, profile
 import sys
@@ -210,10 +211,10 @@ def split_report(report):
     return brief.strip(), details.strip()
 
 
-def skip_reason(card, ticket, config, allowed_group_names):
-    if not supported_type(card):
+def skip_reason(card, ticket, config, allowed_group_names, *, direct=False):
+    if not direct and not supported_type(card):
         return "skipped_type"
-    if is_release_task(card.get("subject")):
+    if not direct and is_release_task(card.get("subject")):
         return "skipped_release"
     if str(card["id"]) != ticket:
         raise ValueError("Ticket mismatch")
@@ -246,20 +247,36 @@ def request_version(card):
 
 
 def publish_note(ticket, report, api, client, config, *, allowed_group_names=(), files=None,
-                 expected_version=None):
+                 expected_version=None, since_ms=0):
     brief, details = split_report(report)
     attachments = dict(files or {})
     if details:
         attachments["analysis.md"] = details.encode("utf-8")
-    result = _send_brief(ticket, brief, api, client, config, allowed_group_names, expected_version)
+    result = _send_brief(ticket, brief, api, client, config, allowed_group_names, expected_version,
+                         since_ms=since_ms)
     return attach_files(ticket, result, attachments, api, client, config, allowed_group_names)
 
 
-def _send_brief(ticket, report, api, client, config, allowed_group_names, expected_version):
-    marker = f"Автономный разбор 1С · SD-{ticket}"
+def delivery_key(ticket, questions):
+    return number(ticket) + (f".q{number(questions[-1].note_id)}" if questions else "")
+
+
+def publish_answer(ticket, answer, api, client, config, questions, since_ms, expected_version):
+    if (not questions or not config.get("agent_id") or not expected_version
+            or not 0 < len(answer.strip()) <= 2400):
+        raise ValueError("Missing question, version or valid answer")
+    return _send_brief(ticket, answer, api, client, config, config["groups"], expected_version,
+                       questions=questions, since_ms=since_ms)
+
+
+def _send_brief(ticket, report, api, client, config, allowed_group_names, expected_version,
+                *, questions=(), since_ms=None):
+    key = delivery_key(ticket, questions)
+    marker = (f"Ответ агента 1С · SD-{ticket} · Примечание №{questions[-1].note_id}"
+              if questions else f"Автономный разбор 1С · SD-{ticket}")
     notes_path = f"/api/v3/requests/{ticket}/notes"
     STATE_DIR.mkdir(exist_ok=True)
-    path = STATE_DIR / f"{ticket}.json"
+    path = STATE_DIR / f"{key}.json"
     state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
     if state and state["status"] == "sent":
         return state
@@ -274,8 +291,12 @@ def _send_brief(ticket, report, api, client, config, allowed_group_names, expect
     if state:
         return state
 
+    if config.get("agent_id") and expected_version is not None:
+        current, answered = note_activity(api, ticket, config["agent_id"], since_ms or 0)
+        if current != questions or (answered and not questions):
+            return {"ticket": ticket, "status": "deferred_changed"}
     card = api.get(f"/api/v3/requests/{ticket}")["request"]
-    reason = skip_reason(card, ticket, config, allowed_group_names)
+    reason = skip_reason(card, ticket, config, allowed_group_names, direct=bool(questions))
     if reason:
         return {"ticket": ticket, "status": reason}
     if expected_version is not None and request_version(card) != expected_version:

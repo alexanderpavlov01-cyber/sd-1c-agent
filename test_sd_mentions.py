@@ -1,0 +1,150 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import sd_mentions as mentions
+import sd_note_delivery as delivery
+import sd_worker as worker
+
+
+TAG = '<span contenteditable="false" mention="7" mention-type="user">@Agent</span>'
+CONFIG = {"agent_id": "7", "author": "Agent", "groups": ["Demo"], "closed": ["8", "9"],
+          "notes_api_key": "dummy"}
+
+
+def note(key, ms, text=TAG, author="4", public=False):
+    return {"id": str(key), "added_time": {"value": str(ms)}, "added_by": {"id": author},
+            "description": text, "show_to_requester": public}
+
+
+def request(status="1", group="Demo"):
+    return {"id": "2", "group": {"name": group}, "created_time": {"value": "1"},
+            "last_updated_time": {"value": "20"}, "has_notes": True,
+            "request_type": {"name": "Запрос на изменение"}, "subject": "Плановый релиз",
+            "status": {"id": status}}
+
+
+class MentionTests(unittest.TestCase):
+    def test_only_native_internal_mentions(self):
+        for text in ("@Agent вопрос", '<span mention="70">Имя</span>',
+                     '<span data-mention="7">Имя</span>', TAG.replace('user', 'group'),
+                     '&lt;span mention="7"&gt;', '<blockquote>' + TAG + '</blockquote>'):
+            self.assertFalse(mentions.pending_questions([note(1, 10, text)], "7", 5))
+        for public in (True, None):
+            self.assertFalse(mentions.pending_questions([note(1, 10, public=public)], "7", 5))
+        self.assertFalse(mentions.pending_questions([note(1, 10)], "7", 11))
+        self.assertTrue(mentions.pending_questions([note(1, 10)], "7", 10))
+
+    def test_chronology_not_list_order(self):
+        notes = [note(5, 15), note(1, 9), note(3, 10), note(2, 10, author="7"), note(4, 14)]
+        self.assertEqual([q.note_id for q in mentions.pending_questions(notes, "7", 1)], ["4", "5"])
+        notes.append(note(6, 16, author="7"))
+        self.assertFalse(mentions.pending_questions(notes, "7", 1))
+        notes.append(note(8, 17, TAG + " Ещё вопрос"))
+        self.assertEqual(mentions.pending_questions(notes, "7", 1)[0].note_id, "8")
+
+    def test_missing_html_and_paginated_notes(self):
+        api = Mock()
+        row = note(3, 11)
+        del row["description"]
+        api.get.side_effect = [
+            {"notes": [row], "list_info": {"has_more_rows": True}},
+            {"notes": [note(2, 10, author="7")], "list_info": {"has_more_rows": False}},
+            {"note": note(3, 11)}]
+        questions, answered = mentions.note_activity(api, "2", "7", 5)
+        self.assertTrue(answered)
+        self.assertEqual(questions[0].note_id, "3")
+        self.assertEqual(api.get.call_args.args[0], "/api/v3/requests/2/notes/3")
+        api.get.side_effect = [{"notes": [row], "list_info": {"has_more_rows": True}}] * 2
+        with self.assertRaises(ValueError):
+            mentions.note_activity(api, "2", "7", 5)
+
+    def test_old_ticket_new_activity_only_open_in_scope(self):
+        api = Mock()
+        rows = [request(), dict(request("9"), id="3"), dict(request(group="Other"), id="4"),
+                dict(request(), id="5", has_notes=False), dict(request("8"), id="6")]
+        api.get.return_value = {"requests": rows, "list_info": {"has_more_rows": False}}
+        self.assertEqual(mentions.updated_tickets(api, CONFIG, 10), {"2"})
+        info = json.loads(api.get.call_args.args[1]["input_data"])["list_info"]
+        self.assertEqual(info["sort_field"], "last_updated_time")
+
+    def test_followup_gets_independent_marker_and_private_reply(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(delivery, "STATE_DIR", Path(tmp)), \
+                patch.object(delivery, "post_note") as post:
+            (Path(tmp) / "2.json").write_text('{"status":"sent"}', encoding="utf8")
+            api = Mock()
+            history = [note(1, 9, author="7"), note(3, 12)]
+            card = request()
+            questions = mentions.pending_questions(history, "7", 10)
+            def send(client, config, path, body):
+                history.append(note(4, 15, body, author="7"))
+                return {"note": history[-1]}
+            def get(path, params=None):
+                if path.endswith("/notes"):
+                    return {"notes": history, "list_info": {"has_more_rows": False}}
+                if path.endswith("/notes/4"):
+                    return {"note": history[-1]}
+                return {"request": card}
+            post.side_effect = send
+            api.get.side_effect = get
+            def publish():
+                return delivery.publish_answer("2", "Уточнение", api, {}, CONFIG, questions,
+                                               10, delivery.request_version(card))
+            self.assertEqual(publish()["status"], "sent")
+            self.assertTrue((Path(tmp) / "2.q3.json").exists())
+            self.assertIn("Примечание №3", post.call_args.args[-1])
+            self.assertFalse(any(delivery.NOTE_FLAGS.values()))
+            publish()
+            post.assert_called_once()
+            self.assertFalse(mentions.note_activity(api, "2", "7", 10)[0])
+
+    def test_closure_or_change_before_post_prevents_reply(self):
+        q = note(3, 12)
+        questions = mentions.pending_questions([q], "7", 10)
+        for card, notes, reason in [(request("9"), [q], "skipped_closed"),
+                                    (request(group="Other"), [q], "skipped_group"),
+                                    (request(), [q, note(4, 15)], "deferred_changed"),
+                                    (request(), [q, note(4, 16, author="7")], "deferred_changed")]:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(delivery, "STATE_DIR", Path(tmp)), patch.object(delivery, "post_note") as post:
+                api = Mock()
+                page = {"notes": notes, "list_info": {"has_more_rows": False}}
+                api.get.side_effect = [page, page, {"request": card}]
+                result = delivery.publish_answer("2", "Ответ", api, {}, CONFIG, questions,
+                                                 10, delivery.request_version(request()))
+                self.assertEqual(result["status"], reason)
+                post.assert_not_called()
+                self.assertFalse(list(Path(tmp).iterdir()))
+
+    def test_poll_direct_mode_and_read_only_check(self):
+        notes = [note(1, 8, author="7"), note(3, 12, TAG + " Где искать?")]
+        export = Mock(return_value={
+            "raw_request": {"request": request()}, "errors": [],
+            "coverage": {"conversation_pages": "complete", "details": "complete"},
+            "events": [{"detail": {"note": n}} for n in notes]})
+        api = Mock()
+        api.get.return_value = {"notes": notes, "list_info": {"has_more_rows": False}}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "ROOT", Path(tmp)), \
+                patch.object(worker, "STATE_DIR", Path(tmp)), patch.object(worker, "collect_images", return_value={}), \
+                patch.object(worker, "candidates", return_value=[]), \
+                patch.object(worker, "updated_tickets", return_value={"2"}), \
+                patch.object(worker, "run_analysis", side_effect=["Черновик", "В модуле документа."]) as run, \
+                patch.object(worker, "publish_answer", return_value={"status": "sent"}) as reply, \
+                patch.object(worker, "publish_note") as primary:
+            jobs, complete = worker.scan(api, 10, CONFIG, check=True)
+            self.assertTrue(complete)
+            self.assertEqual(jobs, [worker.Job("2", "3")])
+            export.assert_not_called()
+            run.assert_not_called()
+            worker.process_ticket(jobs[0], api, 10, "codex", {"export": export}, CONFIG, {})
+            self.assertEqual(export.call_count, 3)
+            self.assertIn('"questions":', run.call_args.args[1])
+            self.assertIn("Где искать?", run.call_args.args[1])
+            self.assertNotIn(worker.REVIEW_PROMPT, run.call_args.args[1])
+            self.assertEqual(reply.call_args.args[1], "В модуле документа.")
+            primary.assert_not_called()
+            notes.append(note(4, 15, "Ответ", author="7"))
+            self.assertEqual(worker.scan(api, 10, CONFIG), ([], True))
+            reply.assert_called_once()
