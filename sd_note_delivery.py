@@ -199,18 +199,82 @@ def is_release_task(subject):
         r" (?:\S+ ){0,5}релиз(?:а|ов)?\b", title))
 
 
+MISSING_DATA = "Недостаточно данных для решения."
+HYPOTHESIS = "## Как проверить гипотезу"
+ASSESSMENTS = {
+    "## Как исправить": "Вывод основан на проверенных данных.",
+    HYPOTHESIS: "Гипотеза. Требуется проверка.",
+    "## Что нужно для решения": MISSING_DATA,
+}
+ASSESSMENT_PREFIX = "Оценка ИИ — "
+SPECULATION = re.compile(r"\b(?:вероятно|предположительно|скорее всего|наиболее вероятн\w*|гипотеза)\b", re.I)
+
+
+def assessed_brief(brief):
+    """Display the assessment separately from the ticket marker and the incident summary."""
+    summary, heading, *_ = (s.strip() for s in brief.splitlines() if s.strip())
+    label = ASSESSMENTS[heading]
+    if label == MISSING_DATA and MISSING_DATA in summary:
+        brief = brief.replace(MISSING_DATA, "", 1).replace("—  ", "— ", 1)
+    return f"**{ASSESSMENT_PREFIX}{label}**\n\n{brief}"
+
+
+class UnverifiedAdvice(ValueError):
+    """A new note needs another review before it can be sent."""
+
+
 def split_report(report):
     brief, sep, details = report.strip().partition("\n## Подробный разбор")
     lines = [line.strip() for line in brief.splitlines() if line.strip()]
     if (len(brief.strip()) > 600 or not 3 <= len(lines) <= 5
             or not re.fullmatch(r"Что произошло\s*—\s*\S.+", lines[0])
-            or lines[1] not in ("## Как исправить", "## Что нужно для решения")
+            or lines[1] not in ASSESSMENTS
             or any(not re.fullmatch(rf"{i}\. \S.+", line)
                    for i, line in enumerate(lines[2:], 1))
             or "SD_READ_FAILED" in report
             or (sep and not details.startswith("\n"))):
         raise ValueError("Expected a short incident summary and 1-3 actions")
     return brief.strip(), details.strip()
+
+
+def outgoing_report(report):
+    """Apply publication rules without rewriting historical reports during quality checks."""
+    brief, details = split_report(report)
+    summary, heading, *steps = (s.strip() for s in brief.splitlines() if s.strip())
+    if ASSESSMENT_PREFIX in brief:
+        raise UnverifiedAdvice("Duplicate assessment")
+    if heading == HYPOTHESIS:
+        if (not re.fullmatch(r"Что произошло\s*—\s*\S.+[.!?]\s+Гипотеза — \S.+", summary)
+                or any(not re.match(r"\d\. (?:Проверить|Сверить|Сравнить|Найти|Сопоставить|Уточнить) ", step)
+                       for step in steps)):
+            raise UnverifiedAdvice("Hypothesis requires an observation and a read-only check")
+    elif SPECULATION.search(brief):
+        raise UnverifiedAdvice("Speculation in incident brief")
+    if heading == "## Что нужно для решения":
+        if MISSING_DATA not in summary:
+            brief = re.sub(r"^Что произошло\s*—\s*", f"Что произошло — {MISSING_DATA} ", brief)
+        if len(brief) > 600:
+            raise UnverifiedAdvice("Shorten the brief to include the missing data notice")
+    elif MISSING_DATA in brief:
+        raise UnverifiedAdvice("Missing data notice conflicts with proposed fix")
+    return brief, details
+
+
+def checked_answer(answer, question_count=1):
+    """Require an explicit assessment for a free-form developer reply."""
+    answer = answer.strip()
+    if not 0 < len(answer) <= 2400 or "SD_READ_FAILED" in answer:
+        raise ValueError("Invalid internal answer")
+    parts = re.split(r"(?m)^" + re.escape(ASSESSMENT_PREFIX), answer)
+    if parts[0].strip() or len(parts) - 1 < question_count:
+        raise UnverifiedAdvice("Missing answer assessment")
+    for part in parts[1:]:
+        label, _, body = part.partition("\n")
+        if label.strip() not in ASSESSMENTS.values() or not body.strip():
+            raise UnverifiedAdvice("Invalid assessment or empty reply")
+        if label.strip() == ASSESSMENTS["## Как исправить"] and SPECULATION.search(body):
+            raise UnverifiedAdvice("Speculation in a reply marked as verified")
+    return answer
 
 
 def skip_reason(card, ticket, config, allowed_group_names, *, direct=False):
@@ -250,12 +314,12 @@ def request_version(card):
 
 def publish_note(ticket, report, api, client, config, *, allowed_group_names=(), files=None,
                  expected_version=None, since_ms=0):
-    brief, details = split_report(report)
+    brief, details = outgoing_report(report)
     attachments = dict(files or {})
     if details:
         attachments["analysis.md"] = details.encode("utf-8")
-    result = _send_brief(ticket, brief, api, client, config, allowed_group_names, expected_version,
-                         since_ms=since_ms)
+    result = _send_brief(ticket, assessed_brief(brief), api, client, config, allowed_group_names,
+                         expected_version, since_ms=since_ms)
     return attach_files(ticket, result, attachments, api, client, config, allowed_group_names)
 
 
@@ -264,11 +328,10 @@ def delivery_key(ticket, questions):
 
 
 def publish_answer(ticket, answer, api, client, config, questions, since_ms, expected_version):
-    if (not questions or not config.get("agent_id") or not expected_version
-            or not 0 < len(answer.strip()) <= 2400):
-        raise ValueError("Missing question, version or valid answer")
-    return _send_brief(ticket, answer, api, client, config, config["groups"], expected_version,
-                       questions=questions, since_ms=since_ms)
+    if not questions or not config.get("agent_id") or not expected_version:
+        raise ValueError("Missing question, agent or version")
+    return _send_brief(ticket, checked_answer(answer, len(questions)), api, client, config,
+                       config["groups"], expected_version, questions=questions, since_ms=since_ms)
 
 
 def _send_brief(ticket, report, api, client, config, allowed_group_names, expected_version,

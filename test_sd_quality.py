@@ -161,6 +161,8 @@ class QualityTests(unittest.TestCase):
         answer = dict(text=quality.clean(render_note("Автономный разбор 1С · SD-2", brief)))
         with patch.object(quality, "ROOT", self.root), patch.object(quality, "STATE_DIR", self.notes):
             self.assertEqual(quality.appendix("2", answer), details)
+            assessed = render_note("Автономный разбор 1С · SD-2", quality.assessed_brief(brief))
+            self.assertEqual(quality.appendix("2", dict(text=quality.clean(assessed))), details)
             self.assertFalse(quality.appendix("2", dict(text="Другой ответ")))
             marker.write_text('{"status":"sent","sha256":"mismatch"}')
             self.assertFalse(quality.appendix("2", answer))

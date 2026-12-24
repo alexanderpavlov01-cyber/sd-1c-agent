@@ -9,6 +9,7 @@ import sd_note_delivery as delivery
 import sd_worker as worker
 
 
+ANSWER = "Оценка ИИ — Вывод основан на проверенных данных.\n\nВ модуле документа."
 TAG = '<span contenteditable="false" mention="7" mention-type="user">@Agent</span>'
 CONFIG = {"agent_id": "7", "author": "Agent", "groups": ["Demo"], "closed": ["8", "9"],
           "notes_api_key": "dummy"}
@@ -70,6 +71,20 @@ class MentionTests(unittest.TestCase):
         info = json.loads(api.get.call_args.args[1]["input_data"])["list_info"]
         self.assertEqual(info["sort_field"], "last_updated_time")
 
+    def test_followup_requires_assessment(self):
+        for body in ("Проверить.", "Оценка ИИ — 97%\nПроверить.", ANSWER.splitlines()[0]):
+            with self.subTest(body=body), self.assertRaises(delivery.UnverifiedAdvice):
+                delivery.checked_answer(body)
+        for label in delivery.ASSESSMENTS.values():
+            self.assertIn(delivery.ASSESSMENT_PREFIX + label, worker.QUESTION_REVIEW)
+
+    def test_multiple_answers_have_independent_assessments(self):
+        mixed = ANSWER + "\n\nОценка ИИ — Недостаточно данных для решения.\n\nНужна дата."
+        self.assertEqual(delivery.checked_answer(mixed, 2), mixed)
+        for bad in (ANSWER, mixed.replace("Нужна дата.", ""), mixed.replace("В модуле", "Вероятно, в модуле")):
+            with self.assertRaises(delivery.UnverifiedAdvice):
+                delivery.checked_answer(bad, 2)
+
     def test_followup_gets_independent_marker_and_private_reply(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(delivery, "STATE_DIR", Path(tmp)), \
                 patch.object(delivery, "post_note") as post:
@@ -90,11 +105,12 @@ class MentionTests(unittest.TestCase):
             post.side_effect = send
             api.get.side_effect = get
             def publish():
-                return delivery.publish_answer("2", "Уточнение", api, {}, CONFIG, questions,
+                return delivery.publish_answer("2", ANSWER, api, {}, CONFIG, questions,
                                                10, delivery.request_version(card))
             self.assertEqual(publish()["status"], "sent")
             self.assertTrue((Path(tmp) / "2.q3.json").exists())
             self.assertIn("Примечание №3", post.call_args.args[-1])
+            self.assertIn("Оценка ИИ — Вывод основан", post.call_args.args[-1])
             self.assertFalse(any(delivery.NOTE_FLAGS.values()))
             publish()
             post.assert_called_once()
@@ -112,11 +128,37 @@ class MentionTests(unittest.TestCase):
                 api = Mock()
                 page = {"notes": notes, "list_info": {"has_more_rows": False}}
                 api.get.side_effect = [page, page, {"request": card}]
-                result = delivery.publish_answer("2", "Ответ", api, {}, CONFIG, questions,
+                result = delivery.publish_answer("2", ANSWER, api, {}, CONFIG, questions,
                                                  10, delivery.request_version(request()))
                 self.assertEqual(result["status"], reason)
                 post.assert_not_called()
                 self.assertFalse(list(Path(tmp).iterdir()))
+
+    def test_followup_preserves_unproven_premise_in_both_prompts(self):
+        previous = "Гипотеза — две строки пропущены при заполнении отчёта."
+        question = "По каким заказам пропущены суммы?"
+        notes = [note(1, 10, previous, author="7"), note(2, 12, TAG + " " + question)]
+        card = {"events": [{"detail": {"note": n}} for n in notes],
+                "questions": [vars(q) for q in mentions.pending_questions(notes, "7", 10)]}
+        guide = (worker.ROOT / "guide.md").read_text(encoding="utf-8-sig")
+        example = guide.split("### Если вопрос опирается на прежнюю гипотезу")[1].split("\n## ")[0]
+        answer = example[example.index("Оценка ИИ — "):].strip()
+        self.assertTrue(answer.startswith("Оценка ИИ — Гипотеза. Требуется проверка."))
+        self.assertIn("Пропуск строк не подтверждён", answer)
+        self.assertIn("заказам А и Б", answer)
+        self.assertIn("версия об их пропуске опровергнута", answer)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "ROOT", Path(tmp)), \
+                patch.object(worker, "run_analysis", side_effect=["Строки пропущены.", answer]) as run:
+            target = Path(tmp) / "answer.md"
+            worker.create_report("2", target, "codex", card)
+            draft, review = [call.args[1] for call in run.call_args_list]
+            for prompt in (draft, review):
+                self.assertIn(previous, prompt)
+                self.assertIn(question, prompt)
+                self.assertIn("Без новых доказательств сохрани статус гипотезы", prompt)
+                self.assertIn("Совпадение сумм само по себе не доказывает", prompt)
+            self.assertIn("не называй их пропущенными", review)
+            self.assertEqual(target.read_text(encoding="utf-8"), answer)
 
     def test_poll_direct_mode_and_read_only_check(self):
         notes = [note(1, 8, author="7"), note(3, 12, TAG + " Где искать?")]
@@ -130,7 +172,7 @@ class MentionTests(unittest.TestCase):
                 patch.object(worker, "STATE_DIR", Path(tmp)), patch.object(worker, "collect_images", return_value={}), \
                 patch.object(worker, "candidates", return_value=[]), \
                 patch.object(worker, "updated_tickets", return_value={"2"}), \
-                patch.object(worker, "run_analysis", side_effect=["Черновик", "В модуле документа."]) as run, \
+                patch.object(worker, "run_analysis", side_effect=["Черновик", ANSWER]) as run, \
                 patch.object(worker, "publish_answer", return_value={"status": "sent"}) as reply, \
                 patch.object(worker, "publish_note") as primary:
             jobs, complete = worker.scan(api, 10, CONFIG, check=True)
@@ -146,7 +188,7 @@ class MentionTests(unittest.TestCase):
                 self.assertIn('"chronology":', call.args[1])
             self.assertIn("Где искать?", run.call_args.args[1])
             self.assertNotIn(worker.REVIEW_PROMPT, run.call_args.args[1])
-            self.assertEqual(reply.call_args.args[1], "В модуле документа.")
+            self.assertEqual(reply.call_args.args[1], ANSWER)
             primary.assert_not_called()
             notes.append(note(4, 15, "Ответ", author="7"))
             self.assertEqual(worker.scan(api, 10, CONFIG), ([], True))

@@ -12,7 +12,8 @@ import subprocess
 import tempfile
 
 from sd_mentions import number
-from sd_note_delivery import ROOT, STATE_DIR, note_text, render_note, save_state, split_report
+from sd_note_delivery import (ROOT, STATE_DIR, assessed_brief, note_text, render_note,
+                              save_state, split_report)
 from sd_worker import NO_UI_FLAGS, connection, locate_codex
 from setup_agent import PROFILE, profile
 
@@ -158,7 +159,8 @@ def appendix(ticket, answer):
                 except (ValueError, OSError):
                     continue
                 if (sha256(details.encode()).hexdigest() == data.get("sha256")
-                        and answer["text"] == clean(render_note(f"Автономный разбор 1С · SD-{ticket}", brief))):
+                        and any(answer["text"] == clean(render_note(f"Автономный разбор 1С · SD-{ticket}", text))
+                                for text in (brief, assessed_brief(brief)))):
                     return clean(details)[:9000]
     return ""
 

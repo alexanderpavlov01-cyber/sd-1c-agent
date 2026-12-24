@@ -73,7 +73,8 @@ class BriefTests(unittest.TestCase):
             self.assertFalse(list(Path(tmp).iterdir()))
 
     def test_json_diagnostics(self):
-        brief = "Что произошло — ошибка JSON.\n## Что нужно для решения\n1. Проверить настройки."
+        brief = ("Что произошло — Недостаточно данных для решения. Ошибка JSON.\n"
+                 "## Что нужно для решения\n1. Проверить настройки.")
         report = (brief + "\n## Подробный разбор\n"
                   "@json-check Настройки 001 Значение 150 Сервер,Путь\n"
                   "@json-check Настройки 002 Значение 0 -")
@@ -92,13 +93,67 @@ class BriefTests(unittest.TestCase):
 
     def test_repair_preserves_limits(self):
         report = "При записи возникла ошибка JSON.\n## Что нужно для решения\n1. Проверить настройку."
-        self.assertEqual(sd_worker.prepare_report(report), "Что произошло — " + report)
+        self.assertEqual(sd_worker.prepare_report(report), "Что произошло — " + sd.MISSING_DATA + " " + report)
         for invalid in ("# Фактура\n" + report, report + "а" * 600, report + "\n4. Лишнее"):
             with self.assertRaises(ValueError):
                 sd_worker.prepare_report(invalid)
 
+    def test_assessment_visible_once_below_ticket_marker(self):
+        guide = (sd.ROOT / "guide.md").read_text(encoding="utf-8-sig")
+        for heading, label in sd.ASSESSMENTS.items():
+            with self.subTest(heading=heading):
+                example = next(p for p in guide.split("\n\n")
+                               if p.startswith("Что произошло —") and heading in p.splitlines())
+                brief, _ = sd.outgoing_report(sd_worker.prepare_report(example))
+                markup = sd.render_note("SD-1", sd.assessed_brief(brief))
+                text = sd.note_text(markup)
+                self.assertTrue(sd.has_marker({"description": markup}, "SD-1"))
+                self.assertEqual(text.count(label), 1)
+                self.assertLess(text.index("Оценка ИИ — " + label), text.index("Что произошло"))
+                self.assertIn(heading[3:], text)
+
+    def test_hypothesis_requires_observation_and_check(self):
+        brief = ("Что произошло — Отказ в журнале. Гипотеза — неверный формат.\n"
+                 "## Как проверить гипотезу\n1. Сверить формат сообщения со схемой.")
+        self.assertEqual(sd_worker.prepare_report(brief), brief)
+        for invalid in (brief.replace("Отказ в журнале. ", ""),
+                        brief.replace("Сверить", "Изменить"),
+                        brief.replace(sd.HYPOTHESIS, "## Как исправить")):
+            with self.subTest(invalid=invalid), self.assertRaises(sd.UnverifiedAdvice):
+                sd.publish_note("1", invalid, None, None, {})
+
+    def test_unknown_solution_examples(self):
+        guide = (sd.ROOT / "guide.md").read_text(encoding="utf-8-sig")
+        examples = [part for part in guide.split("\n\n")
+                    if part.startswith("Что произошло — Недостаточно данных для решения.")]
+        for fact in ("расшифровку начислений", "текущий фильтр дат"):
+            with self.subTest(fact=fact):
+                example = next(part for part in examples if fact in part)
+                self.assertEqual(sd_worker.prepare_report(example), example)
+                self.assertIn("## Что нужно для решения", example)
+                self.assertNotIn("## Как исправить", example)
+
+    def test_missing_data_warning_preserves_history_and_length_limit(self):
+        old = "Что произошло — Сумма не меняется.\n## Что нужно для решения\n1. Сверить период."
+        self.assertEqual(sd.split_report(old), (old, ""))
+        brief = sd_worker.prepare_report(old)
+        self.assertEqual(sd.outgoing_report(brief), (brief, ""))
+        self.assertEqual(brief.count(sd.MISSING_DATA), 1)
+        exact = old + "а" * (600 - len(brief))
+        self.assertEqual(len(sd_worker.prepare_report(exact)), 600)
+        with self.assertRaises(sd.UnverifiedAdvice):
+            sd_worker.prepare_report(exact + "а")
+
+    def test_no_speculative_publication(self):
+        for brief in ("Что произошло — Сбой.\n## Что нужно для решения\n1. Вероятно, выбран другой вид.",
+                      "Что произошло — Скорее всего, сбой загрузки.\n## Как исправить\n1. Повторить.",
+                      "Что произошло — Недостаточно данных для решения.\n## Как исправить\n1. Повторить."):
+            with self.subTest(brief=brief), self.assertRaises(sd.UnverifiedAdvice):
+                sd.publish_note("1", brief, None, None, {})
+
     def test_review_before_publication(self):
-        brief = "Что произошло — сводка пришла рано.\n## Что нужно для решения\n1. Сверить расписание."
+        brief = ("Что произошло — Недостаточно данных для решения. Сводка пришла рано.\n"
+                 "## Что нужно для решения\n1. Сверить расписание.")
         def fake_exec(args, **kwargs):
             disabled = {args[i+1] for i, flag in enumerate(args) if flag == "--disable"}
             self.assertTrue({"computer_use", "plugins", "browser_use", "browser_use_external",
@@ -118,6 +173,8 @@ class BriefTests(unittest.TestCase):
             self.assertIn("Совпадение артикула", prompt)
             self.assertIn("При снятом признаке проверь Состав отдельно", prompt)
             self.assertIn("Не переспрашивай уже известное", prompt)
+            self.assertIn(sd.MISSING_DATA, prompt)
+            self.assertNotIn("вероятный объект", prompt)
             self.assertIn("Различай названия обработок и связанных заданий", prompt)
             path = Path(args[args.index("--output-last-message") + 1])
             if path.name == "draft.md":
@@ -216,6 +273,8 @@ class BriefTests(unittest.TestCase):
                                      {"notes_api_key": "test", "closed": ["9"]}, allowed_group_names=["Demo"])
             self.assertEqual(result["status"], "sent")
             self.assertIn("Что нужно для решения", note["description"])
+            self.assertIn("Оценка ИИ — " + sd.MISSING_DATA, note["description"])
+            self.assertEqual(note["description"].count(sd.MISSING_DATA), 1)
             self.assertNotIn("Фактура", note["description"])
             self.assertEqual(upload.call_args.args[2:4], ("analysis.md", "Фактура".encode()))
 
@@ -311,6 +370,27 @@ class FreshnessTests(unittest.TestCase):
                 self.assertIn(rule, prompt)
         self.assertNotIn('"ms": 30', draft)
         self.assertIn('"ms": 30', review)
+
+    def test_speculation_rechecked_before_sending(self):
+        guess = ("Что произошло — Доплаты нет.\n## Что нужно для решения\n"
+                 "1. Вероятно, применяется начисление из другого документа.")
+        fixed = ("Что произошло — Доплаты нет, документ недоступен.\n## Что нужно для решения\n"
+                 "1. Сохранить расшифровку расчёта до правок.")
+        self.run.side_effect = ["Черновик", guess, fixed]
+        self.poll(*(self.card() for _ in range(4)))
+        self.assertIn("Перепиши примечание без догадок", self.run.call_args.args[1])
+        self.publish.assert_called_once()
+        brief = self.publish.call_args.args[1]
+        self.assertIn(sd.MISSING_DATA, brief)
+        self.assertNotIn("Вероятно", brief)
+
+    def test_repeated_speculation_stops_delivery(self):
+        guess = "Что произошло — Вероятно, сбой.\n## Как исправить\n1. Повторить."
+        self.run.side_effect = ["Черновик", guess, guess]
+        with self.assertRaises(sd.UnverifiedAdvice):
+            self.poll(*(self.card() for _ in range(4)))
+        self.publish.assert_not_called()
+        self.assertFalse(list(self.root.iterdir()))
 
     def test_repeated_change_deferred_without_saving(self):
         self.poll(self.card(), self.card(), self.card("A"), self.card("B"))
