@@ -1,4 +1,5 @@
 import multiprocessing
+from datetime import datetime, timedelta
 from pathlib import Path
 import tempfile
 import unittest
@@ -117,6 +118,44 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(polls, [0, 60, 120])
         self.assertEqual(self.launch.call_count, 3)
         self.assertEqual(self.queue.waiting(), 2)
+
+    def test_work_hours_and_fixed_deadline(self):
+        start = datetime(2026, 12, 23, 6)
+        end = start.replace(hour=19)
+        for now in (start, end - timedelta(microseconds=1)):
+            self.assertEqual(sd_worker.work_deadline((6, 19), now), end)
+        for now in (start - timedelta(seconds=1), end, end.replace(hour=23)):
+            self.assertIsNone(sd_worker.work_deadline((6, 19), now))
+        with self.assertRaises(ValueError):
+            sd_worker.work_deadline((19, 6), start)
+
+    def test_stop_at_end_of_scan_preserves_queue(self):
+        stopped = False
+        def scan():
+            nonlocal stopped
+            stopped = True
+            return [Job("1")], True
+        serve(self.queue, scan, self.launch, sleep=lambda _: None, stopping=lambda: stopped)
+        self.launch.assert_not_called()
+        self.assertEqual(self.queue.waiting(), 1)
+
+    def test_stop_drains_active_jobs_without_refilling_slots(self):
+        now = 0
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+            self.assertLess(now, 5)
+        process = Mock(pid=11, exitcode=0, is_alive=lambda: now < 3)
+        launch = Mock(return_value=process)
+        scan = Mock(return_value=([Job("1"), Job("2")], True))
+        serve(self.queue, scan, launch, clock=lambda: now, sleep=sleep,
+              stopping=lambda: launch.called)
+        scan.assert_called_once()
+        launch.assert_called_once_with(Job("1"))
+        process.join.assert_called_once()
+        self.assertFalse(self.queue.active)
+        self.assertEqual(self.queue.waiting(), 1)
+        self.assertEqual(now, 3)
 
     def test_real_child_processes_and_priority_while_busy(self):
         ctx = multiprocessing.get_context("spawn")

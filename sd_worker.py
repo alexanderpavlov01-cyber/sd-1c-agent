@@ -700,12 +700,31 @@ def run_job(job, log_queue):
         raise SystemExit(1) from None
 
 
+def work_deadline(hours, now):
+    """Return today's fixed local deadline, including across sleep and midnight."""
+    start, end = hours
+    if not 0 <= start < end <= 23:
+        raise ValueError("Expected local hours 0 <= START < END <= 23")
+    if start <= now.hour < end:
+        return now.replace(hour=end, minute=0, second=0, microsecond=0)
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Inspect the queue once, without AI or publication")
+    parser.add_argument("--work-hours", type=int, nargs=2, metavar=("START", "END"),
+                        help="Start only within these local hours and finish active jobs at END")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     first_run = not PROFILE.exists()
+    deadline = None
+    if args.work_hours:
+        deadline = work_deadline(args.work_hours, datetime.now())
+        if deadline is None:
+            return
+        if first_run:
+            raise RuntimeError("Missing worker profile")
     settings = profile()
     api, cutoff, _, config = connection(settings)
     if args.check or first_run:
@@ -715,7 +734,13 @@ def main():
         return
     with (ROOT / ".sd-worker.lock").open("a+b") as lock:
         lock.seek(0)
-        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except PermissionError:
+            if deadline is not None:
+                logging.info("Another worker holds the coordinator lock")
+                return
+            raise
         worker_log = logging.FileHandler(PROFILE.parent / "worker-runtime.log", encoding="utf-8")
         worker_log.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
         logging.getLogger().addHandler(worker_log)
@@ -733,7 +758,10 @@ def main():
         logging.info("Worker started pid=%d interval=%ds limit=%d mentions=%s", os.getpid(),
                      POLL_SECONDS, MAX_WORKERS, bool(config.get("agent_id")))
         try:
-            serve(queue, lambda: scan(api, cutoff, config), launch)
+            if deadline is not None:
+                logging.info("Scheduled stop at %s", deadline)
+            serve(queue, lambda: scan(api, cutoff, config), launch,
+                  stopping=lambda: deadline is not None and datetime.now() >= deadline)
         finally:
             for _, process in queue.active.values():
                 process.join()

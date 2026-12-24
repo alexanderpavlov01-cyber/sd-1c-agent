@@ -57,9 +57,9 @@ class WorkQueue:
                 self.db.execute("UPDATE jobs SET running=0 WHERE ticket=?", (ticket,))
             logging.info("SD-%s worker finished exit=%s active=%d", ticket, code, len(self.active))
 
-    def dispatch(self, launch):
+    def dispatch(self, launch, *, stopping=lambda: False):
         self.reap()
-        while len(self.active) < MAX_WORKERS:
+        while len(self.active) < MAX_WORKERS and not stopping():
             row = self.db.execute("""SELECT ticket,question FROM jobs WHERE running=0
                 ORDER BY (question <> '') DESC, seq LIMIT 1""").fetchone()
             if row is None:
@@ -81,11 +81,11 @@ class WorkQueue:
         self.db.close()
 
 
-def serve(queue, scan, launch, *, clock=time.monotonic, sleep=time.sleep):
+def serve(queue, scan, launch, *, clock=time.monotonic, sleep=time.sleep, stopping=lambda: False):
     """Start scans on minute boundaries relative to startup. Never overlap scans."""
     deadline = clock()
     ready = False
-    while True:
+    while not stopping():
         if clock() >= deadline:
             try:
                 jobs, complete = scan()
@@ -100,8 +100,14 @@ def serve(queue, scan, launch, *, clock=time.monotonic, sleep=time.sleep):
                 deadline += (1 + int((clock() - deadline) // POLL_SECONDS)) * POLL_SECONDS
         if ready:
             try:
-                queue.dispatch(launch)
+                queue.dispatch(launch, stopping=stopping)
             except Exception as error:
                 logging.error("Dispatch failed: %s", type(error).__name__)
                 ready = False
         sleep(min(1.0, max(0.0, deadline - clock())))
+    logging.info("Scheduled stop, waiting for %d active jobs", len(queue.active))
+    while queue.active:
+        queue.reap()
+        if queue.active:
+            sleep(1.0)
+    logging.info("Scheduled stop complete")
