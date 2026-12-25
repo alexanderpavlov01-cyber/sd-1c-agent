@@ -9,7 +9,13 @@ import sd_note_delivery as delivery
 import sd_worker as worker
 
 
-ANSWER = "Оценка ИИ — Вывод основан на проверенных данных.\n\nВ модуле документа."
+ANSWER = ("Оценка ИИ — Вывод основан на проверенных данных.\n## Анализ\nВ модуле документа.\n"
+          "## Решение для специалиста\n- Проверить условие отбора.\n## Вопросы для уточнения\nУточнений нет.")
+UNKNOWN = ("Оценка ИИ — Недостаточно данных для решения.\n## Анализ\nНужна дата.\n"
+           "## Решение для специалиста\n- Сверить дату.\n## Вопросы для уточнения\n1. Когда был сбой?")
+HYPOTHESIS = ("Оценка ИИ — Гипотеза. Требуется проверка.\n## Анализ\nИтог не меняется. "
+              "Гипотеза — ограничен период.\n## Решение для специалиста\n- Сверить период.\n"
+              "## Вопросы для уточнения\nУточнений нет.")
 TAG = '<span contenteditable="false" mention="7" mention-type="user">@Agent</span>'
 CONFIG = {"agent_id": "7", "author": "Agent", "groups": ["Demo"], "closed": ["8", "9"],
           "notes_api_key": "dummy"}
@@ -79,21 +85,34 @@ class MentionTests(unittest.TestCase):
             self.assertIn(delivery.ASSESSMENT_PREFIX + label, worker.QUESTION_REVIEW)
 
     def test_multiple_answers_have_independent_assessments(self):
-        mixed = ANSWER + "\n\nОценка ИИ — Недостаточно данных для решения.\n\nНужна дата."
+        mixed = ANSWER + "\n\n" + UNKNOWN
         self.assertEqual(delivery.checked_answer(mixed, 2), mixed)
         for bad in (ANSWER, mixed.replace("Нужна дата.", ""), mixed.replace("В модуле", "Вероятно, в модуле")):
             with self.assertRaises(delivery.UnverifiedAdvice):
                 delivery.checked_answer(bad, 2)
 
-    def test_followup_colors_each_answer_separately(self):
-        mixed = (ANSWER + "\nОценка ИИ — Гипотеза. Требуется проверка.\nСверить период."
-                 "\nОценка ИИ — Недостаточно данных для решения.\nНужна дата.")
+    def test_followup_marks_each_answer_without_forcing_theme(self):
+        mixed = "\n\n".join((ANSWER, HYPOTHESIS, UNKNOWN))
         markup = delivery.render_note("SD-1", delivery.checked_answer(mixed, 3))
-        self.assertEqual(markup.count("background-color:"), 3)
-        self.assertIn("🟢 Оценка ИИ — Вывод основан", markup)
-        self.assertIn("🟡 Оценка ИИ — Гипотеза.", markup)
-        self.assertIn("🔴 Оценка ИИ — Недостаточно данных", markup)
-        self.assertIn("<p>Сверить период.</p>", markup)
+        self.assertNotIn("style=", markup)
+        self.assertIn("<p>🟢 Оценка ИИ — Вывод основан на проверенных данных.</p>", markup)
+        self.assertIn("<p>🟡 Оценка ИИ — Гипотеза. Требуется проверка.</p>", markup)
+        self.assertIn("<p>🔴 Оценка ИИ — Недостаточно данных для решения.</p>", markup)
+        self.assertIn("<li>Сверить период.</li>", markup)
+        self.assertEqual(markup.count("<h3>Анализ</h3>"), 3)
+        steps = "\n" + delivery.USER_STEPS + "\n1. Выберите период."
+        for answer in (HYPOTHESIS, UNKNOWN):
+            with self.assertRaises(delivery.UnverifiedAdvice):
+                delivery.checked_answer(ANSWER + "\n" + answer + steps, 2)
+
+    def test_long_followup_preserves_all_text_and_checks(self):
+        body = ", ".join(f"документ {i}" for i in range(250))
+        answer = ANSWER.replace("В модуле документа.", body)
+        markup = delivery.render_note("SD-1", delivery.checked_answer(answer))
+        self.assertIn(body, delivery.note_text(markup))
+        for invalid in ("   ", answer + " SD_READ_FAILED", answer + " Вероятно, сбой."):
+            with self.assertRaises(ValueError):
+                delivery.checked_answer(invalid)
 
     def test_followup_gets_independent_marker_and_private_reply(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(delivery, "STATE_DIR", Path(tmp)), \
@@ -151,7 +170,7 @@ class MentionTests(unittest.TestCase):
         card = {"events": [{"detail": {"note": n}} for n in notes],
                 "questions": [vars(q) for q in mentions.pending_questions(notes, "7", 10)]}
         guide = (worker.ROOT / "guide.md").read_text(encoding="utf-8-sig")
-        example = guide.split("### Если вопрос опирается на прежнюю гипотезу")[1].split("\n## ")[0]
+        example = guide.split("### Если вопрос опирается на прежнюю гипотезу")[1].split("\n\n## Проверки")[0]
         answer = example[example.index("Оценка ИИ — "):].strip()
         self.assertTrue(answer.startswith("Оценка ИИ — Гипотеза. Требуется проверка."))
         self.assertIn("Пропуск строк не подтверждён", answer)
@@ -168,6 +187,7 @@ class MentionTests(unittest.TestCase):
                 self.assertIn("Без новых доказательств сохрани статус гипотезы", prompt)
                 self.assertIn("Совпадение сумм само по себе не доказывает", prompt)
             self.assertIn("не называй их пропущенными", review)
+            self.assertIn(worker.ANSWER_FORMAT, review)
             self.assertEqual(target.read_text(encoding="utf-8"), answer)
 
     def test_poll_direct_mode_and_read_only_check(self):

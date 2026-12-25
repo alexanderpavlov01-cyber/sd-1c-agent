@@ -57,7 +57,7 @@ def note_text(description):
     )
     text = html.unescape(re.sub(r"<[^>]*>", "", with_breaks)).strip()
     # Keep delivery checks and historical appendix matching independent of decoration.
-    for label, (icon, _, _) in ASSESSMENT_STYLES.items():
+    for label, icon in ASSESSMENT_ICONS.items():
         text = text.replace(f"{icon} {label}", label)
     return text
 
@@ -95,8 +95,8 @@ def render_note(marker, report):
         heading = re.match(r"^#{1,6}\s+(.+)", line)
         item = LIST_ITEM.match(line)
         is_fence = line.lstrip().startswith("```")
-        assessment = ASSESSMENT_STYLES.get(line.strip())
-        if not line.strip() or heading or item or is_fence or assessment:
+        icon = ASSESSMENT_ICONS.get(line.strip())
+        if not line.strip() or heading or item or is_fence or icon:
             if paragraph:
                 blocks.append(f'<p>{inline_html(" ".join(paragraph))}</p>')
                 paragraph.clear()
@@ -114,14 +114,10 @@ def render_note(marker, report):
                     break
                 code.append(code_line)
             blocks.append(f'<pre><code>{html.escape(chr(10).join(code))}</code></pre>')
-        elif assessment:
-            icon, foreground, background = assessment
-            blocks.append(
-                f'<p style="color: {foreground}; background-color: {background}; padding: 6px 10px">'
-                f'<strong>{icon} {html.escape(line.strip())}</strong></p>'
-            )
+        elif icon:
+            blocks.append(f'<p>{icon} {html.escape(line.strip())}</p>')
         elif heading:
-            blocks.append(f'<h3 style="color: #174566">{inline_html(heading[1])}</h3>')
+            blocks.append(f'<h3>{inline_html(heading[1])}</h3>')
         elif item:
             blocks.append(f'<li>{inline_html(item["text"])}</li>')
         elif line.strip():
@@ -218,16 +214,25 @@ ASSESSMENTS = {
     "## Что нужно для решения": MISSING_DATA,
 }
 ASSESSMENT_PREFIX = "Оценка ИИ — "
-ASSESSMENT_STYLES = {
-    ASSESSMENT_PREFIX + ASSESSMENTS["## Как исправить"]: ("🟢", "#166534", "#DCFCE7"),
-    ASSESSMENT_PREFIX + ASSESSMENTS[HYPOTHESIS]: ("🟡", "#854D0E", "#FEF3C7"),
-    ASSESSMENT_PREFIX + MISSING_DATA: ("🔴", "#991B1B", "#FEE2E2"),
+ASSESSMENT_ICONS = {
+    ASSESSMENT_PREFIX + ASSESSMENTS["## Как исправить"]: "🟢",
+    ASSESSMENT_PREFIX + ASSESSMENTS[HYPOTHESIS]: "🟡",
+    ASSESSMENT_PREFIX + MISSING_DATA: "🔴",
 }
 SPECULATION = re.compile(r"\b(?:вероятно|предположительно|скорее всего|наиболее вероятн\w*|гипотеза)\b", re.I)
 
 
+ANALYSIS = "## Анализ"
+SPECIALIST = "## Решение для специалиста"
+QUESTIONS = "## Вопросы для уточнения"
+USER_STEPS = "## Шаги для пользователя для исправления"
+NO_QUESTIONS = "Уточнений нет."
+
+
 def assessed_brief(brief):
-    """Display the assessment separately from the ticket marker and the incident summary."""
+    """Rebuild the optional assessment when matching archived notes."""
+    if brief.startswith(ASSESSMENT_PREFIX):
+        return brief
     summary, heading, *_ = (s.strip() for s in brief.splitlines() if s.strip())
     label = ASSESSMENTS[heading]
     if label == MISSING_DATA and MISSING_DATA in summary:
@@ -240,57 +245,90 @@ class UnverifiedAdvice(ValueError):
 
 
 def split_report(report):
+    """Keep archived summaries readable for the retrospective quality check."""
     brief, sep, details = report.strip().partition("\n## Подробный разбор")
-    lines = [line.strip() for line in brief.splitlines() if line.strip()]
-    if (len(brief.strip()) > 600 or not 3 <= len(lines) <= 5
-            or not re.fullmatch(r"Что произошло\s*—\s*\S.+", lines[0])
-            or lines[1] not in ASSESSMENTS
-            or any(not re.fullmatch(rf"{i}\. \S.+", line)
-                   for i, line in enumerate(lines[2:], 1))
-            or "SD_READ_FAILED" in report
-            or (sep and not details.startswith("\n"))):
-        raise ValueError("Expected a short incident summary and 1-3 actions")
+    if "SD_READ_FAILED" in report or (sep and not details.startswith("\n")):
+        raise ValueError("Invalid incident report")
+    if not brief.startswith(ASSESSMENT_PREFIX):
+        lines = [line.strip() for line in brief.splitlines() if line.strip()]
+        if (not 3 <= len(lines) <= 5
+                or not re.fullmatch(r"Что произошло\s*—\s*\S.+", lines[0])
+                or lines[1] not in ASSESSMENTS
+                or any(not re.fullmatch(rf"{i}\. \S.+", line)
+                       for i, line in enumerate(lines[2:], 1))):
+            raise UnverifiedAdvice("Missing assessment or invalid historical report")
     return brief.strip(), details.strip()
 
 
-def outgoing_report(report):
-    """Apply publication rules without rewriting historical reports during quality checks."""
-    brief, details = split_report(report)
-    summary, heading, *steps = (s.strip() for s in brief.splitlines() if s.strip())
-    if ASSESSMENT_PREFIX in brief:
-        raise UnverifiedAdvice("Duplicate assessment")
-    if heading == HYPOTHESIS:
-        if (not re.fullmatch(r"Что произошло\s*—\s*\S.+[.!?]\s+Гипотеза — \S.+", summary)
-                or any(not re.match(r"\d\. (?:Проверить|Сверить|Сравнить|Найти|Сопоставить|Уточнить) ", step)
-                       for step in steps)):
+def _numbered(lines, *, questions=False):
+    for index, line in enumerate(lines, 1):
+        if not re.fullmatch(rf"{index}\. \S.+", line) or (questions and not line.endswith("?")):
+            raise UnverifiedAdvice("Expected a numbered list")
+
+
+def _check_sections(label, body):
+    sections = {}
+    current = None
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            if line in sections:
+                raise UnverifiedAdvice("Duplicate section")
+            current = line
+            sections[current] = []
+        elif current is None:
+            raise UnverifiedAdvice("Expected analysis heading")
+        else:
+            sections[current].append(line)
+
+    required = [ANALYSIS, SPECIALIST, QUESTIONS]
+    if list(sections) not in (required, required + [USER_STEPS]) or not all(sections.values()):
+        raise UnverifiedAdvice("Missing, empty or unexpected section")
+    analysis = " ".join(sections[ANALYSIS])
+    actions = sections[SPECIALIST]
+    if any(not re.fullmatch(r"- \S.+", action) for action in actions):
+        raise UnverifiedAdvice("Expected specialist actions as bullets")
+    if label == ASSESSMENTS[HYPOTHESIS]:
+        if (not re.fullmatch(r"\S.+[.!?]\s+Гипотеза — \S.+", analysis)
+                or any(not re.match(r"- (?:Проверить|Сверить|Сравнить|Найти|Сопоставить|Уточнить) ", action)
+                       for action in actions)):
             raise UnverifiedAdvice("Hypothesis requires an observation and a read-only check")
-    elif SPECULATION.search(brief):
-        raise UnverifiedAdvice("Speculation in incident brief")
-    if heading == "## Что нужно для решения":
-        if MISSING_DATA not in summary:
-            brief = re.sub(r"^Что произошло\s*—\s*", f"Что произошло — {MISSING_DATA} ", brief)
-        if len(brief) > 600:
-            raise UnverifiedAdvice("Shorten the brief to include the missing data notice")
-    elif MISSING_DATA in brief:
-        raise UnverifiedAdvice("Missing data notice conflicts with proposed fix")
-    return brief, details
+    elif SPECULATION.search(body):
+        raise UnverifiedAdvice("Speculation outside hypothesis")
+    if label != MISSING_DATA and MISSING_DATA in body:
+        raise UnverifiedAdvice("Conflicting assessment")
+    no_questions = sections[QUESTIONS] == [NO_QUESTIONS]
+    if not no_questions:
+        _numbered(sections[QUESTIONS], questions=True)
+    if USER_STEPS in sections:
+        if label != ASSESSMENTS["## Как исправить"] or not no_questions:
+            raise UnverifiedAdvice("User steps require a verified answer without open questions")
+        _numbered(sections[USER_STEPS])
 
 
 def checked_answer(answer, question_count=1):
-    """Require an explicit assessment for a free-form developer reply."""
+    """Validate each developer reply independently, including its assessment."""
     answer = answer.strip()
-    if not 0 < len(answer) <= 2400 or "SD_READ_FAILED" in answer:
+    if not answer or "SD_READ_FAILED" in answer:
         raise ValueError("Invalid internal answer")
     parts = re.split(r"(?m)^" + re.escape(ASSESSMENT_PREFIX), answer)
     if parts[0].strip() or len(parts) - 1 < question_count:
         raise UnverifiedAdvice("Missing answer assessment")
     for part in parts[1:]:
         label, _, body = part.partition("\n")
-        if label.strip() not in ASSESSMENTS.values() or not body.strip():
+        if label.rstrip() not in ASSESSMENTS.values() or not body.strip() or ASSESSMENT_PREFIX in body:
             raise UnverifiedAdvice("Invalid assessment or empty reply")
-        if label.strip() == ASSESSMENTS["## Как исправить"] and SPECULATION.search(body):
-            raise UnverifiedAdvice("Speculation in a reply marked as verified")
+        _check_sections(label.rstrip(), body)
     return answer
+
+
+def outgoing_report(report):
+    brief, details = split_report(report)
+    if brief.count(ASSESSMENT_PREFIX) != 1:
+        raise UnverifiedAdvice("Expected one assessment in the initial report")
+    return checked_answer(brief), details
 
 
 def skip_reason(card, ticket, config, allowed_group_names, *, direct=False):
@@ -334,7 +372,7 @@ def publish_note(ticket, report, api, client, config, *, allowed_group_names=(),
     attachments = dict(files or {})
     if details:
         attachments["analysis.md"] = details.encode("utf-8")
-    result = _send_brief(ticket, assessed_brief(brief), api, client, config, allowed_group_names,
+    result = _send_brief(ticket, brief, api, client, config, allowed_group_names,
                          expected_version, since_ms=since_ms)
     return attach_files(ticket, result, attachments, api, client, config, allowed_group_names)
 

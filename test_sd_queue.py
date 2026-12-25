@@ -25,7 +25,8 @@ def simulate_job(root, job, logs):
     api = Mock()
     api.get.return_value = {"notes": [], "list_info": {"has_more_rows": False}}
     client = {"export": Mock(return_value=card)}
-    brief = "Что произошло — уточнение.\n## Как исправить\n1. Проверить настройку."
+    brief = ("Оценка ИИ — Вывод основан на проверенных данных.\n## Анализ\nПолучено уточнение.\n"
+             "## Решение для специалиста\n- Проверить настройку.\n## Вопросы для уточнения\nУточнений нет.")
     with patch.object(sd_worker, "PROFILE", root / "dummy"), \
             patch.object(sd_worker, "STATE_DIR", root), patch.object(sd_worker, "ROOT", root), \
             patch.object(sd_worker, "profile", return_value={}), \
