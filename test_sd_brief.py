@@ -100,17 +100,31 @@ class BriefTests(unittest.TestCase):
 
     def test_assessment_visible_once_below_ticket_marker(self):
         guide = (sd.ROOT / "guide.md").read_text(encoding="utf-8-sig")
+        colors = {"## Как исправить": ("🟢", "#DCFCE7"),
+                  "## Как проверить гипотезу": ("🟡", "#FEF3C7"),
+                  "## Что нужно для решения": ("🔴", "#FEE2E2")}
         for heading, label in sd.ASSESSMENTS.items():
             with self.subTest(heading=heading):
                 example = next(p for p in guide.split("\n\n")
                                if p.startswith("Что произошло —") and heading in p.splitlines())
                 brief, _ = sd.outgoing_report(sd_worker.prepare_report(example))
                 markup = sd.render_note("SD-1", sd.assessed_brief(brief))
+                icon, background = colors[heading]
+                self.assertIn(f"background-color: {background}", markup)
+                self.assertIn(f"<strong>{icon} Оценка ИИ — {label}</strong>", markup)
                 text = sd.note_text(markup)
+                self.assertEqual(text, sd.note_text(markup.replace(icon + " ", "")))
                 self.assertTrue(sd.has_marker({"description": markup}, "SD-1"))
                 self.assertEqual(text.count(label), 1)
                 self.assertLess(text.index("Оценка ИИ — " + label), text.index("Что произошло"))
                 self.assertIn(heading[3:], text)
+
+    def test_only_exact_assessment_lines_get_color(self):
+        label = sd.ASSESSMENT_PREFIX + sd.MISSING_DATA
+        markup = sd.render_note("SD-1", f"Цитата — {label}\n{label} <script>\n```\n{label}\n```")
+        self.assertNotIn("background-color", markup)
+        self.assertNotIn("🔴", markup)
+        self.assertIn("&lt;script&gt;", markup)
 
     def test_hypothesis_requires_observation_and_check(self):
         brief = ("Что произошло — Отказ в журнале. Гипотеза — неверный формат.\n"
@@ -273,6 +287,7 @@ class BriefTests(unittest.TestCase):
                                      {"notes_api_key": "test", "closed": ["9"]}, allowed_group_names=["Demo"])
             self.assertEqual(result["status"], "sent")
             self.assertIn("Что нужно для решения", note["description"])
+            self.assertIn("🔴 Оценка ИИ", note["description"])
             self.assertIn("Оценка ИИ — " + sd.MISSING_DATA, note["description"])
             self.assertEqual(note["description"].count(sd.MISSING_DATA), 1)
             self.assertNotIn("Фактура", note["description"])

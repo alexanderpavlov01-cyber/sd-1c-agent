@@ -85,6 +85,16 @@ class MentionTests(unittest.TestCase):
             with self.assertRaises(delivery.UnverifiedAdvice):
                 delivery.checked_answer(bad, 2)
 
+    def test_followup_colors_each_answer_separately(self):
+        mixed = (ANSWER + "\nОценка ИИ — Гипотеза. Требуется проверка.\nСверить период."
+                 "\nОценка ИИ — Недостаточно данных для решения.\nНужна дата.")
+        markup = delivery.render_note("SD-1", delivery.checked_answer(mixed, 3))
+        self.assertEqual(markup.count("background-color:"), 3)
+        self.assertIn("🟢 Оценка ИИ — Вывод основан", markup)
+        self.assertIn("🟡 Оценка ИИ — Гипотеза.", markup)
+        self.assertIn("🔴 Оценка ИИ — Недостаточно данных", markup)
+        self.assertIn("<p>Сверить период.</p>", markup)
+
     def test_followup_gets_independent_marker_and_private_reply(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(delivery, "STATE_DIR", Path(tmp)), \
                 patch.object(delivery, "post_note") as post:
@@ -110,7 +120,7 @@ class MentionTests(unittest.TestCase):
             self.assertEqual(publish()["status"], "sent")
             self.assertTrue((Path(tmp) / "2.q3.json").exists())
             self.assertIn("Примечание №3", post.call_args.args[-1])
-            self.assertIn("Оценка ИИ — Вывод основан", post.call_args.args[-1])
+            self.assertIn("🟢 Оценка ИИ — Вывод основан", post.call_args.args[-1])
             self.assertFalse(any(delivery.NOTE_FLAGS.values()))
             publish()
             post.assert_called_once()

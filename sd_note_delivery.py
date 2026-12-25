@@ -55,7 +55,11 @@ def note_text(description):
     with_breaks = re.sub(
         r"<(?:br\b[^>]*|/(?:div|p|pre|h[1-6]|li|ul|ol))>", "\n", description, flags=re.I
     )
-    return html.unescape(re.sub(r"<[^>]*>", "", with_breaks)).strip()
+    text = html.unescape(re.sub(r"<[^>]*>", "", with_breaks)).strip()
+    # Keep delivery checks and historical appendix matching independent of decoration.
+    for label, (icon, _, _) in ASSESSMENT_STYLES.items():
+        text = text.replace(f"{icon} {label}", label)
+    return text
 
 
 def has_marker(note, marker):
@@ -91,7 +95,8 @@ def render_note(marker, report):
         heading = re.match(r"^#{1,6}\s+(.+)", line)
         item = LIST_ITEM.match(line)
         is_fence = line.lstrip().startswith("```")
-        if not line.strip() or heading or item or is_fence:
+        assessment = ASSESSMENT_STYLES.get(line.strip())
+        if not line.strip() or heading or item or is_fence or assessment:
             if paragraph:
                 blocks.append(f'<p>{inline_html(" ".join(paragraph))}</p>')
                 paragraph.clear()
@@ -109,6 +114,12 @@ def render_note(marker, report):
                     break
                 code.append(code_line)
             blocks.append(f'<pre><code>{html.escape(chr(10).join(code))}</code></pre>')
+        elif assessment:
+            icon, foreground, background = assessment
+            blocks.append(
+                f'<p style="color: {foreground}; background-color: {background}; padding: 6px 10px">'
+                f'<strong>{icon} {html.escape(line.strip())}</strong></p>'
+            )
         elif heading:
             blocks.append(f'<h3 style="color: #174566">{inline_html(heading[1])}</h3>')
         elif item:
@@ -207,6 +218,11 @@ ASSESSMENTS = {
     "## Что нужно для решения": MISSING_DATA,
 }
 ASSESSMENT_PREFIX = "Оценка ИИ — "
+ASSESSMENT_STYLES = {
+    ASSESSMENT_PREFIX + ASSESSMENTS["## Как исправить"]: ("🟢", "#166534", "#DCFCE7"),
+    ASSESSMENT_PREFIX + ASSESSMENTS[HYPOTHESIS]: ("🟡", "#854D0E", "#FEF3C7"),
+    ASSESSMENT_PREFIX + MISSING_DATA: ("🔴", "#991B1B", "#FEE2E2"),
+}
 SPECULATION = re.compile(r"\b(?:вероятно|предположительно|скорее всего|наиболее вероятн\w*|гипотеза)\b", re.I)
 
 
@@ -216,7 +232,7 @@ def assessed_brief(brief):
     label = ASSESSMENTS[heading]
     if label == MISSING_DATA and MISSING_DATA in summary:
         brief = brief.replace(MISSING_DATA, "", 1).replace("—  ", "— ", 1)
-    return f"**{ASSESSMENT_PREFIX}{label}**\n\n{brief}"
+    return f"{ASSESSMENT_PREFIX}{label}\n\n{brief}"
 
 
 class UnverifiedAdvice(ValueError):
