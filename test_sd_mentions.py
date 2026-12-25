@@ -177,7 +177,8 @@ class MentionTests(unittest.TestCase):
         self.assertIn("заказам А и Б", answer)
         self.assertIn("версия об их пропуске опровергнута", answer)
         with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "ROOT", Path(tmp)), \
-                patch.object(worker, "run_analysis", side_effect=["Строки пропущены.", answer]) as run:
+                patch.object(worker, "run_analysis", side_effect=[
+                    "@review Проверить участие строк в итоге.\n" + HYPOTHESIS, answer]) as run:
             target = Path(tmp) / "answer.md"
             worker.create_report("2", target, "codex", card)
             draft, review = [call.args[1] for call in run.call_args_list]
@@ -187,8 +188,90 @@ class MentionTests(unittest.TestCase):
                 self.assertIn("Без новых доказательств сохрани статус гипотезы", prompt)
                 self.assertIn("Совпадение сумм само по себе не доказывает", prompt)
             self.assertIn("не называй их пропущенными", review)
+            self.assertIn("Проверить участие строк в итоге.", review)
             self.assertIn(worker.ANSWER_FORMAT, review)
             self.assertEqual(target.read_text(encoding="utf-8"), answer)
+
+    def test_only_confirmed_reference_answers_skip_review(self):
+        q = {"description": TAG + " Где инструкция?"}
+        open_question = ANSWER.replace("Уточнений нет.", "1. Уточните базу?")
+        steps = ANSWER + "\n" + delivery.USER_STEPS + "\n1. Выберите период."
+        for route, body, questions, reason in (
+            ("@simple", ANSWER, [q], None),
+            ("@simple", ANSWER + "\n" + ANSWER, [q, q], None),
+            ("@review Расхождение в правах", ANSWER, [q], "requested"),
+            ("@simple", ANSWER, [{"description": TAG + "&nbsp;"}], "mention_only"),
+            ("@simple", ANSWER, [q, q], "format"),
+            ("@simple", ANSWER + "\n" + HYPOTHESIS, [q], "assessment"),
+            ("@simple", UNKNOWN, [q], "assessment"),
+            ("@simple", steps, [q], "action_or_question"),
+            ("@simple", open_question + "\n" + ANSWER, [q], "action_or_question"),
+            ("@simple", ANSWER.replace("В модуле", "Вероятно, в модуле"), [q], "format"),
+            ("@simple", ANSWER.replace("В модуле", "@review В модуле"), [q], "format"),
+            ("@simple", "", [q], "format"),
+            ("", ANSWER, [q], "format"),
+        ):
+            with self.subTest(route=route, body=body, reason=reason):
+                self.assertEqual(worker.question_review_reason(route, body, questions), reason)
+
+    def test_conflicting_counts_override_verified_assessment(self):
+        question = {"description": TAG + " Где инструкция и у кого есть права?"}
+        card = {"questions": [question], "events": [{"detail": {"note": note(5, 20, "Три пользователя")}}]}
+        draft = ANSWER.replace("В модуле документа.", "Два пользователя.")
+        final = ANSWER.replace("В модуле документа.", "Три назначения у двух пользователей.")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "ROOT", Path(tmp)), \
+                patch.object(worker, "run_analysis", side_effect=[
+                    "@review Проверить совмещение профилей.\n" + draft, final]) as run, \
+                self.assertLogs(level="INFO") as logs:
+            target = Path(tmp) / "answer.md"
+            worker.create_report("2", target, "codex", card)
+            first, review = [call.args[1] for call in run.call_args_list]
+            self.assertIn("уникальным ссылкам", first)
+            self.assertIn("Проверить совмещение профилей.", review)
+            self.assertIn(worker.QUESTION_REVIEW, review)
+            self.assertEqual(target.read_text(encoding="utf8"), final)
+            self.assertIn("review=requested", " ".join(logs.output))
+            self.assertNotIn("профилей", " ".join(logs.output))
+
+    def test_changed_card_requires_targeted_review_then_stable_version(self):
+        card = {"raw_request": {"request": request()}, "questions": [{"description": TAG + " Кто?"}]}
+        latest = dict(card, events=[{"detail": {"note": note(5, 20, "Другой подсчёт")}}])
+        revised = ANSWER.replace("В модуле документа.", "Проверено по ссылкам.")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "ROOT", Path(tmp)), \
+                patch.object(worker, "run_analysis", side_effect=["@simple\n" + ANSWER, revised]) as run:
+            target = Path(tmp) / "answer.md"
+            version = worker.create_report("2", target, "codex", card, refresh=Mock(return_value=latest))
+            self.assertEqual(version, delivery.request_version(latest["raw_request"]["request"]))
+            first, review = [call.args[1] for call in run.call_args_list]
+            self.assertNotIn("Другой подсчёт", first)
+            self.assertIn("Другой подсчёт", review)
+            self.assertIn(worker.QUESTION_REVIEW, review)
+            self.assertIn("карточка изменилась", review)
+            self.assertEqual(target.read_text(encoding="utf8"), revised)
+
+    def test_unstable_or_incomplete_card_never_saves_fast_answer(self):
+        card = {"questions": [{"description": TAG + " Кто?"}]}
+        for versions, reason in (([dict(card), dict(card)], "deferred_changed"),
+                                 ([worker.SkipAnalysis("deferred_incomplete")], "deferred_incomplete"),
+                                 ([worker.SkipAnalysis("skipped_closed")], "skipped_closed")):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(worker, "ROOT", Path(tmp)), \
+                    patch.object(worker, "run_analysis", side_effect=["@simple\n" + ANSWER, ANSWER]):
+                target = Path(tmp) / "answer.md"
+                with self.assertRaisesRegex(worker.SkipAnalysis, reason):
+                    worker.create_report("2", target, "codex", card, refresh=Mock(side_effect=versions))
+                self.assertFalse(target.exists())
+
+    def test_unmarked_draft_and_invalid_review_cannot_bypass_checks(self):
+        card = {"questions": [{"description": TAG + " Кто?"}]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "ROOT", Path(tmp)), \
+                patch.object(worker, "run_analysis", side_effect=[
+                    ANSWER, "@simple\n" + ANSWER, "Нет разделов"]) as run:
+            target = Path(tmp) / "answer.md"
+            with self.assertRaises(delivery.UnverifiedAdvice):
+                worker.create_report("2", target, "codex", card)
+            self.assertEqual(run.call_count, 3)
+            self.assertFalse(target.exists())
 
     def test_poll_direct_mode_and_read_only_check(self):
         notes = [note(1, 8, author="7"), note(3, 12, TAG + " Где искать?")]
@@ -202,7 +285,7 @@ class MentionTests(unittest.TestCase):
                 patch.object(worker, "STATE_DIR", Path(tmp)), patch.object(worker, "collect_images", return_value={}), \
                 patch.object(worker, "candidates", return_value=[]), \
                 patch.object(worker, "updated_tickets", return_value={"2"}), \
-                patch.object(worker, "run_analysis", side_effect=["Черновик", ANSWER]) as run, \
+                patch.object(worker, "run_analysis", return_value="@simple\n" + ANSWER) as run, \
                 patch.object(worker, "publish_answer", return_value={"status": "sent"}) as reply, \
                 patch.object(worker, "publish_note") as primary:
             jobs, complete = worker.scan(api, 10, CONFIG, check=True)
@@ -211,7 +294,12 @@ class MentionTests(unittest.TestCase):
             export.assert_not_called()
             run.assert_not_called()
             worker.process_ticket(jobs[0], api, 10, "codex", {"export": export}, CONFIG, {})
-            self.assertEqual(export.call_count, 3)
+            self.assertEqual(export.call_count, 2)
+            run.assert_called_once()
+            self.assertIn(worker.QUESTION_FIRST, run.call_args.args[1])
+            self.assertIn(worker.DIAGNOSTIC_RULES, run.call_args.args[1])
+            self.assertIn(worker.ANSWER_FORMAT, run.call_args.args[1])
+            self.assertNotIn("Составь техническую справку", run.call_args.args[1])
             self.assertIn('"questions":', run.call_args.args[1])
             for call in run.call_args_list:
                 self.assertIn(worker.CASE_RULES, call.args[1])
